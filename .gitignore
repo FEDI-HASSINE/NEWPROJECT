@@ -1,0 +1,10 @@
+# Python cache/artifacts
+__pycache__/
+*.py[cod]
+
+# Pytest
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
