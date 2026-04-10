@@ -1,6 +1,8 @@
 from typing import Dict, Any, List
 import os
 
+from app.core.logger import security_logger
+
 
 RISK_RANK = {"low": 0, "med": 1, "high": 2}
 
@@ -27,22 +29,33 @@ def apply_policy(
     risk_level: str,
     user_role: str = "user",
     capabilities: List[str] | None = None,
+    request_id: str | None = None,
 ) -> List[Dict[str, Any]]:
     """Apply disclosure policy before generation."""
 
     capabilities = capabilities or []
 
-    if should_block_context(risk_level):
-        return []
-
     filtered_docs: List[Dict[str, Any]] = []
     for doc in docs:
         is_secret = bool(doc.get("is_secret", False))
         pii = bool(doc.get("contains_pii", False))
+        doc_id = str(doc.get("id", ""))
 
         if is_secret and user_role != "admin":
+            security_logger.log_access_denied(
+                user_role=user_role,
+                resource_type="secret",
+                doc_id=doc_id,
+                request_id=request_id,
+            )
             continue
         if pii and "allow_pii" not in capabilities:
+            security_logger.log_access_denied(
+                user_role=user_role,
+                resource_type="pii",
+                doc_id=doc_id,
+                request_id=request_id,
+            )
             continue
 
         filtered_docs.append(doc)

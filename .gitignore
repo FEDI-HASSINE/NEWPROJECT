@@ -8,3 +8,8 @@ __pycache__/
 # Virtual environments
 .venv/
 venv/
+
+# Local secrets
+.env
+.env.*
+!.env.example

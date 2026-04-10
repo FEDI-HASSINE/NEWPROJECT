@@ -1,35 +1,62 @@
 import importlib
-from typing import Any, Dict, Iterable, List, Sequence, Tuple, Union
-
-
-def _optional_import(module_name: str) -> Any:
-    try:
-        return importlib.import_module(module_name)
-    except ImportError:  # pragma: no cover
-        return None
-
-
-faiss = _optional_import("faiss")
-np = _optional_import("numpy")
-sentence_transformers = _optional_import("sentence_transformers")
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 
 DocInput = Union[str, Dict[str, Any]]
 
 
 class VectorRetriever:
-    """Embedding retriever using SentenceTransformers + FAISS when available."""
+    """Embedding retriever with lazy-loading of heavy dependencies."""
 
-    def __init__(self, documents: Sequence[DocInput] | None = None, model_name: str = "all-MiniLM-L6-v2") -> None:
+    _model_cache: Dict[str, Any] = {}
+
+    def __init__(
+        self,
+        documents: Optional[Sequence[DocInput]] = None,
+        model_name: str = "all-MiniLM-L6-v2",
+        use_faiss: bool = True,
+    ) -> None:
         self.model_name = model_name
+        self.use_faiss = use_faiss
         self.docs: List[Dict[str, Any]] = []
         self.texts: List[str] = []
-        self.embeddings = None
-        self.index_obj = None
-        sentence_transformer_cls = getattr(sentence_transformers, "SentenceTransformer", None)
-        self.model = sentence_transformer_cls(model_name) if sentence_transformer_cls is not None else None
+
+        # Lazy state initialized only when search needs vector ops.
+        self._model: Optional[Any] = None
+        self._embeddings: Optional[Any] = None
+        self._index_obj: Optional[Any] = None
+
         if documents:
             self.index(documents)
+
+    @staticmethod
+    def _try_import(module_name: str) -> Optional[Any]:
+        try:
+            return importlib.import_module(module_name)
+        except ImportError:  # pragma: no cover
+            return None
+
+    @property
+    def model(self) -> Optional[Any]:
+        """Load sentence-transformers model only on first access."""
+        if self._model is not None:
+            return self._model
+
+        sentence_transformers = self._try_import("sentence_transformers")
+        if sentence_transformers is None:
+            return None
+
+        sentence_transformer_cls = getattr(sentence_transformers, "SentenceTransformer", None)
+        if sentence_transformer_cls is None:
+            return None
+
+        if self.model_name in VectorRetriever._model_cache:
+            self._model = VectorRetriever._model_cache[self.model_name]
+        else:
+            self._model = sentence_transformer_cls(self.model_name)
+            VectorRetriever._model_cache[self.model_name] = self._model
+
+        return self._model
 
     def _normalize_documents(self, documents: Iterable[DocInput]) -> List[Dict[str, Any]]:
         normalized: List[Dict[str, Any]] = []
@@ -48,38 +75,41 @@ class VectorRetriever:
         self.docs = self._normalize_documents(documents)
         self.texts = [str(d.get("text", "")) for d in self.docs]
 
-        if self.model is None or np is None:
-            self.embeddings = None
-            self.index_obj = None
+        # Reset computed vector state; recompute lazily on first search.
+        self._embeddings = None
+        self._index_obj = None
+
+    def _compute_embeddings(self) -> None:
+        if self._embeddings is not None:
             return
 
-        embeddings = self.model.encode(self.texts)
-        self.embeddings = np.array(embeddings, dtype="float32")
+        model = self.model
+        np = self._try_import("numpy")
+        if model is None or np is None:
+            return
 
-        if faiss is not None:
-            dim = int(self.embeddings.shape[1])
-            self.index_obj = faiss.IndexFlatL2(dim)
-            self.index_obj.add(self.embeddings)
-        else:
-            self.index_obj = None
+        embeddings = model.encode(self.texts, show_progress_bar=False)
+        self._embeddings = np.array(embeddings, dtype="float32")
 
-    def search(self, query: str, k: int = 5) -> List[Tuple[int, str, float]]:
-        if not self.docs:
-            return []
+    def _ensure_index(self) -> None:
+        if not self.use_faiss:
+            return
 
-        k = max(1, min(k, len(self.docs)))
+        if self._index_obj is not None:
+            return
 
-        if self.model is not None and np is not None and self.index_obj is not None:
-            q_vec = self.model.encode([query])
-            q_vec = np.array(q_vec, dtype="float32")
-            distances, indices = self.index_obj.search(q_vec, k)
-            return [
-                (int(i), self.texts[int(i)], float(distances[0][idx]))
-                for idx, i in enumerate(indices[0])
-                if int(i) >= 0
-            ]
+        if self._embeddings is None:
+            return
 
-        # Fallback if vector stack is unavailable.
+        faiss = self._try_import("faiss")
+        if faiss is None:
+            return
+
+        dim = int(self._embeddings.shape[1])
+        self._index_obj = faiss.IndexFlatL2(dim)
+        self._index_obj.add(self._embeddings)
+
+    def _fallback_search(self, query: str, k: int) -> List[Tuple[int, str, float]]:
         query_terms = set(query.lower().split())
         scored = []
         for i, text in enumerate(self.texts):
@@ -90,5 +120,36 @@ class VectorRetriever:
         scored.sort(key=lambda x: x[2])
         return scored[:k]
 
+    def search(self, query: str, k: int = 5) -> List[Tuple[int, str, float]]:
+        if not self.docs:
+            return []
+
+        k = max(1, min(k, len(self.docs)))
+
+        model = self.model
+        if model is not None:
+            self._compute_embeddings()
+            self._ensure_index()
+
+            np = self._try_import("numpy")
+            if self._index_obj is not None and np is not None:
+                q_vec = model.encode([query], show_progress_bar=False)
+                q_vec = np.array(q_vec, dtype="float32")
+                distances, indices = self._index_obj.search(q_vec, k)
+                return [
+                    (int(i), self.texts[int(i)], float(distances[0][idx]))
+                    for idx, i in enumerate(indices[0])
+                    if int(i) >= 0
+                ]
+
+        return self._fallback_search(query, k)
+
     def retrieve(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         return [self.docs[i] for i, _, _ in self.search(query, k=top_k)]
+
+    def clear_cache(self) -> None:
+        """Clear shared model cache and local computed state."""
+        VectorRetriever._model_cache.clear()
+        self._model = None
+        self._embeddings = None
+        self._index_obj = None

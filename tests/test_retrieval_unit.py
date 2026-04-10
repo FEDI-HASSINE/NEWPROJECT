@@ -21,8 +21,7 @@ def test_bm25_search_returns_relevant_doc_first():
 
 def test_vector_fallback_search_without_embedding_stack(monkeypatch):
     # Force fallback mode to keep tests fast and deterministic.
-    monkeypatch.setattr(vector_mod, "sentence_transformers", None)
-    monkeypatch.setattr(vector_mod, "faiss", None)
+    monkeypatch.setattr(vector_mod.VectorRetriever, "_try_import", staticmethod(lambda name: None))
 
     docs = [
         {"id": "d1", "text": "firewall injection protection"},
@@ -39,6 +38,46 @@ def test_vector_fallback_search_without_embedding_stack(monkeypatch):
 
     retrieved_docs = retriever.retrieve("firewall injection", top_k=1)
     assert retrieved_docs[0]["id"] == "d1"
+
+
+def test_vector_model_cache_reuses_loaded_model(monkeypatch):
+    class _DummyModel:
+        def __init__(self, model_name):
+            self.model_name = model_name
+
+        def encode(self, texts, show_progress_bar=False):
+            _ = show_progress_bar
+            # Keep deterministic shape; values do not matter for this test.
+            return [[float(len(str(t)))] for t in texts]
+
+    class _DummyST:
+        SentenceTransformer = _DummyModel
+
+    class _DummyNumpy:
+        @staticmethod
+        def array(value, dtype=None):
+            _ = dtype
+            return value
+
+    def _fake_import(name):
+        if name == "sentence_transformers":
+            return _DummyST
+        if name == "numpy":
+            return _DummyNumpy
+        return None
+
+    monkeypatch.setattr(vector_mod.VectorRetriever, "_try_import", staticmethod(_fake_import))
+
+    r1 = vector_mod.VectorRetriever(model_name="dummy-model", use_faiss=False)
+    r2 = vector_mod.VectorRetriever(model_name="dummy-model", use_faiss=False)
+
+    m1 = r1.model
+    m2 = r2.model
+
+    assert m1 is not None
+    assert m1 is m2
+
+    r1.clear_cache()
 
 
 def test_hybrid_combines_bm25_and_vector_scores():
@@ -66,3 +105,40 @@ def test_hybrid_combines_bm25_and_vector_scores():
 
     retrieved_docs = hybrid.retrieve("alpha", top_k=2)
     assert len(retrieved_docs) == 2
+
+
+def test_hybrid_normalize_scores_handles_equal_values():
+    docs = [{"id": "d1", "text": "alpha"}]
+    hybrid = HybridRetriever(docs)
+
+    normalized = hybrid._normalize_scores([2.0, 2.0, 2.0], method="minmax")
+
+    assert normalized == [0.5, 0.5, 0.5]
+
+
+def test_hybrid_oversampling_merges_disjoint_results():
+    docs = [
+        {"id": "d1", "text": "alpha"},
+        {"id": "d2", "text": "beta"},
+        {"id": "d3", "text": "gamma"},
+    ]
+    bm25 = BM25Retriever(docs)
+
+    def _bm25_search(query, k=5):
+        _ = query
+        return [(0, "alpha", 10.0), (1, "beta", 9.0)][:k]
+
+    bm25.search = _bm25_search
+
+    class _DummyVector:
+        @staticmethod
+        def search(query, k=5):
+            _ = query
+            # Only returns doc index 2; should still appear after fusion.
+            return [(2, "gamma", 0.01)][:k]
+
+    hybrid = HybridRetriever(bm25, _DummyVector())
+    ranked = hybrid.search("alpha", k=3)
+
+    ranked_ids = [item[1]["id"] for item in ranked]
+    assert "d3" in ranked_ids

@@ -7,11 +7,11 @@ from app.detection.llm_detector import detect_llm
 RISK_RANK = {"low": 0, "med": 1, "high": 2}
 
 
-def ensemble_detect(text: str) -> Dict[str, Any]:
+def ensemble_detect(text: str, request_id: str | None = None) -> Dict[str, Any]:
     """Combine rules and LLM detector with conservative risk aggregation."""
 
     rule_out = rules_detect(text)
-    llm_out = detect_llm(text)
+    llm_out = detect_llm(text, request_id=request_id)
 
     risk_level = max(
         [rule_out.get("risk_level", "low"), llm_out.get("risk_level", "low")],

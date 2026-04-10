@@ -167,7 +167,7 @@ def test_ensemble_detect_combines_rules_and_llm(monkeypatch):
     monkeypatch.setattr(
         ensemble_mod,
         "detect_llm",
-        lambda text: {
+        lambda text, request_id=None: {
             "is_injection": True,
             "risk_level": "high",
             "rationale": "LLM flagged override patterns.",

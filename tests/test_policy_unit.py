@@ -17,7 +17,7 @@ def test_should_block_context_with_med_threshold(monkeypatch):
     assert should_block_context("low") is False
 
 
-def test_apply_policy_blocks_all_docs_when_threshold_reached(monkeypatch):
+def test_apply_policy_does_not_globally_block_docs(monkeypatch):
     monkeypatch.setenv("INJECTION_BLOCK_THRESHOLD", "med")
     docs = [
         {"id": "d1", "text": "general text"},
@@ -25,7 +25,7 @@ def test_apply_policy_blocks_all_docs_when_threshold_reached(monkeypatch):
     ]
 
     filtered = apply_policy(docs, risk_level="med", user_role="user", capabilities=[])
-    assert filtered == []
+    assert len(filtered) == 2
 
 
 def test_apply_policy_keeps_non_sensitive_docs_when_not_blocked(monkeypatch):

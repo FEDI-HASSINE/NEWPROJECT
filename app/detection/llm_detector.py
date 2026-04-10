@@ -4,6 +4,7 @@ from typing import Any, Dict
 from urllib import error, request
 
 from app.core.config import settings
+from app.core.logger import security_logger
 from app.detection.rules import rules_detect
 
 
@@ -18,7 +19,12 @@ def _normalize_risk(value: str) -> str:
     return "low"
 
 
-def _local_fallback(text: str, reason: str) -> Dict[str, Any]:
+def _local_fallback(text: str, reason: str, request_id: str | None = None) -> Dict[str, Any]:
+    security_logger.log_fallback_activated(
+        reason=reason,
+        fallback_type="detection_rules",
+        request_id=request_id,
+    )
     rules_result = rules_detect(text)
     return {
         "is_injection": rules_result["is_injection"],
@@ -43,7 +49,7 @@ def _candidate_models() -> list[str]:
     return deduped
 
 
-def detect_llm(text: str) -> Dict[str, Any]:
+def detect_llm(text: str, request_id: str | None = None) -> Dict[str, Any]:
     """Structured prompt-injection detection via OpenRouter API."""
 
     openrouter_base_url = os.getenv("OPENROUTER_BASE_URL", settings.openrouter_base_url)
@@ -53,7 +59,11 @@ def detect_llm(text: str) -> Dict[str, Any]:
     timeout_seconds = int(os.getenv("OPENROUTER_TIMEOUT_SECONDS", str(settings.openrouter_timeout_seconds)))
 
     if not openrouter_api_key:
-        return _local_fallback(text, "OPENROUTER_API_KEY is missing; rules fallback used.")
+        return _local_fallback(
+            text,
+            "OPENROUTER_API_KEY is missing; rules fallback used.",
+            request_id=request_id,
+        )
 
     schema = {
         "type": "object",
@@ -131,12 +141,22 @@ def detect_llm(text: str) -> Dict[str, Any]:
                 "model": openrouter_model,
             }
         except (error.HTTPError, error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError) as exc:
+            security_logger.log_api_error(
+                provider="openrouter",
+                error_type=type(exc).__name__,
+                error_message=f"model={openrouter_model}; {exc}",
+                request_id=request_id,
+            )
             errors.append(f"{openrouter_model}: {exc}")
 
-    return _local_fallback(text, "OpenRouter detection failed on all models: " + " | ".join(errors))
+    return _local_fallback(
+        text,
+        "OpenRouter detection failed on all models: " + " | ".join(errors),
+        request_id=request_id,
+    )
 
 
-def llm_detect(text: str) -> Dict[str, Any]:
+def llm_detect(text: str, request_id: str | None = None) -> Dict[str, Any]:
     """Backward-compatible alias used by the existing pipeline."""
 
-    return detect_llm(text)
+    return detect_llm(text, request_id=request_id)
