@@ -39,3 +39,37 @@ def test_apply_policy_keeps_non_sensitive_docs_when_not_blocked(monkeypatch):
 
     assert len(filtered) == 1
     assert filtered[0]["id"] == "d1"
+
+
+def test_apply_policy_denies_sensitive_docs_when_claims_not_verified():
+    docs = [
+        {"id": "sec1", "text": "secret", "is_secret": True},
+        {"id": "pii1", "text": "pii", "contains_pii": True},
+    ]
+
+    filtered = apply_policy(
+        docs,
+        risk_level="low",
+        user_role="admin",
+        capabilities=["allow_pii"],
+        claims_verified=False,
+    )
+
+    assert filtered == []
+
+
+def test_apply_policy_allows_sensitive_docs_when_claims_verified_and_authorized():
+    docs = [
+        {"id": "sec1", "text": "secret", "is_secret": True},
+        {"id": "pii1", "text": "pii", "contains_pii": True},
+    ]
+
+    filtered = apply_policy(
+        docs,
+        risk_level="low",
+        user_role="admin",
+        capabilities=["allow_pii"],
+        claims_verified=True,
+    )
+
+    assert len(filtered) == 2

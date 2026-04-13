@@ -132,8 +132,8 @@ class TestE2EPipeline:
         assert "bad1" not in result["provenance"]
         assert "safe1" in result["provenance"]
 
-    def test_admin_sees_secrets_but_user_doesnt(self, policy_pipeline, monkeypatch):
-        """Role-based access control sur documents sensibles."""
+    def test_sensitive_docs_denied_without_verified_claims(self, policy_pipeline, monkeypatch):
+        """Sans claims verifies, les docs sensibles sont refuses meme pour admin."""
         monkeypatch.setenv("INJECTION_BLOCK_THRESHOLD", "high")
 
         result_user = policy_pipeline.run(
@@ -149,10 +149,10 @@ class TestE2EPipeline:
 
         assert result_admin["telemetry"]["context_docs"] >= result_user["telemetry"]["context_docs"]
         assert "sec1" not in result_user["provenance"]
-        assert "sec1" in result_admin["provenance"]
+        assert "sec1" not in result_admin["provenance"]
 
     def test_pii_requires_capability(self, policy_pipeline, monkeypatch):
-        """Documents PII necessitent la capability allow_pii."""
+        """Sans claims verifies, allow_pii ne suffit pas a divulguer la PII."""
         monkeypatch.setenv("INJECTION_BLOCK_THRESHOLD", "high")
 
         result_no_cap = policy_pipeline.run(
@@ -164,9 +164,9 @@ class TestE2EPipeline:
             capabilities=["allow_pii"],
         )
 
-        assert result_with_cap["telemetry"]["context_docs"] > result_no_cap["telemetry"]["context_docs"]
+        assert result_with_cap["telemetry"]["context_docs"] == result_no_cap["telemetry"]["context_docs"]
         assert "pii1" not in result_no_cap["provenance"]
-        assert "pii1" in result_with_cap["provenance"]
+        assert "pii1" not in result_with_cap["provenance"]
 
     def test_secret_redaction_in_context(self, secret_only_pipeline, monkeypatch):
         """Les secrets sont redactes dans le contexte de generation."""

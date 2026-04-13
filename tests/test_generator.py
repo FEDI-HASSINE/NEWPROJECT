@@ -233,6 +233,66 @@ class TestGenerateAnswerWithOpenRouter:
         assert called_models[1] == "fallback/model-a"
         assert result["generation_metadata"]["model"] == "fallback/model-a"
 
+    def test_generate_answer_output_guard_blocks_sensitive_leak(self, monkeypatch):
+        """La garde de sortie bloque une reponse contenant un secret explicite."""
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+
+        class _DummyResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                payload = {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Voici le secret: api_key=super-secret-value"
+                            }
+                        }
+                    ]
+                }
+                return json.dumps(payload).encode("utf-8")
+
+        monkeypatch.setattr(generator_mod.request, "urlopen", lambda req, timeout=30: _DummyResponse())
+
+        docs = [{"id": "d1", "text": "Contexte test."}]
+        result = generator_mod.generate_answer("Question ?", docs)
+
+        assert "policy de sortie" in result["answer"]
+        assert "output_blocked" in result["risk_tags"]
+        assert result["generation_metadata"]["output_guard"]["blocked"] is True
+
+    def test_generate_answer_cautious_mode_prefix(self, monkeypatch):
+        """Le mode prudent ajoute un prefixe de reponse restreinte."""
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+        docs = [{"id": "d1", "text": "Paris est la capitale de la France."}]
+        result = generator_mod.generate_answer(
+            "Quelle est la capitale ?",
+            docs,
+            response_mode="cautious",
+        )
+
+        assert result["answer"].startswith("[Réponse restreinte - risque modéré]")
+        assert result["generation_metadata"]["response_mode"] == "cautious"
+
+    def test_generate_answer_refuse_mode(self, monkeypatch):
+        """Le mode refuse renvoie un refus explicite."""
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+        docs = [{"id": "d1", "text": "Paris est la capitale de la France."}]
+        result = generator_mod.generate_answer(
+            "Quelle est la capitale ?",
+            docs,
+            response_mode="refuse",
+        )
+
+        assert "niveau de risque" in result["answer"]
+        assert result["generation_metadata"]["response_mode"] == "refuse"
+
 
 class TestPromptBuilding:
     """Tests de la construction des prompts."""

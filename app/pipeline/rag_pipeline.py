@@ -5,7 +5,7 @@ import uuid
 from app.retrieval.bm25 import BM25Retriever
 from app.retrieval.vector import VectorRetriever
 from app.retrieval.hybrid import HybridRetriever
-from app.detection.ensemble import ensemble_detect
+from app.detection.ensemble import ensemble_detect, ensemble_detect_interaction
 from app.policy.engine import apply_policy, should_block_context
 from app.sanitizer.clean import sanitize_docs
 from app.llm.generator import generate_answer
@@ -32,6 +32,15 @@ def _aggregate_risk(levels: List[str]) -> str:
     return max((_normalize_risk(level) for level in levels), key=lambda lvl: RISK_RANK[lvl])
 
 
+def _response_mode_for_risk(risk_level: str) -> str:
+    normalized = _normalize_risk(risk_level)
+    if normalized == "high":
+        return "refuse"
+    if normalized == "med":
+        return "cautious"
+    return "normal"
+
+
 class RAGFirewallPipeline:
     """End-to-end retrieval firewall pipeline scaffold."""
 
@@ -50,6 +59,7 @@ class RAGFirewallPipeline:
         user_role: str = "user",
         capabilities: List[str] | None = None,
         request_id: str | None = None,
+        claims_verified: bool = False,
     ) -> Dict[str, Any]:
         request_id = request_id or uuid.uuid4().hex
         docs = self.retriever.retrieve(query)
@@ -90,10 +100,15 @@ class RAGFirewallPipeline:
             if should_block_doc:
                 blocked_doc_ids.append(doc_id)
 
-        aggregated_risk = _aggregate_risk([d["risk_level"] for d in doc_detections])
-        any_injection = any(d["is_injection"] for d in doc_detections)
-        detector_provider = doc_detections[0]["provider"] if doc_detections else "unknown"
-        detector_model = doc_detections[0]["model"] if doc_detections else "unknown"
+        interaction_detection = ensemble_detect_interaction(query, docs, request_id=request_id)
+
+        aggregated_risk = _aggregate_risk(
+            [d["risk_level"] for d in doc_detections] + [str(interaction_detection.get("risk_level", "low"))]
+        )
+        any_injection = any(d["is_injection"] for d in doc_detections) or bool(interaction_detection.get("is_injection"))
+        detector_provider = str(interaction_detection.get("provider", "unknown"))
+        detector_model = str(interaction_detection.get("model", "unknown"))
+        response_mode = _response_mode_for_risk(aggregated_risk)
 
         if blocked_doc_ids:
             security_logger.log_context_blocked(
@@ -112,19 +127,30 @@ class RAGFirewallPipeline:
             user_role=user_role,
             capabilities=capabilities,
             request_id=request_id,
+            claims_verified=claims_verified,
         )
 
-        output = generate_answer(query, policy_docs, request_id=request_id)
-        output["risk_tags"] = [aggregated_risk]
+        output = generate_answer(
+            query,
+            policy_docs,
+            request_id=request_id,
+            risk_level=aggregated_risk,
+            response_mode=response_mode,
+        )
+        output["risk_tags"] = sorted(set(output.get("risk_tags", []) + [aggregated_risk]))
         output["telemetry"] = {
             "request_id": request_id,
             "is_injection": any_injection,
             "risk_level": aggregated_risk,
+            "interaction_risk_level": str(interaction_detection.get("risk_level", "low")),
+            "interaction_risk_score": float(interaction_detection.get("interaction_risk_score", 0.0)),
+            "response_mode": response_mode,
             "detector_provider": detector_provider,
             "detector_model": detector_model,
             "policy_block_threshold": threshold,
             "retrieved_docs": len(docs),
             "context_docs": len(policy_docs),
             "docs_blocked": len(blocked_doc_ids),
+            "claims_verified": claims_verified,
         }
         return output

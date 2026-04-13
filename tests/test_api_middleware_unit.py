@@ -1,7 +1,6 @@
 import app.api.middleware as middleware
 import app.api.routes as routes
 import pytest
-from types import SimpleNamespace
 
 
 def test_validate_role_accepts_known_roles():
@@ -65,6 +64,20 @@ def test_user_id_overrides_ip_for_client_identity():
     id_from_user_other_ip = limiter._get_client_id(client_ip="2.2.2.2", user_id="abc")
 
     assert id_from_user == id_from_user_other_ip
+
+
+def test_build_rate_limit_key_uses_subject_ip_and_api_fingerprint():
+    key = middleware.build_rate_limit_key("sub-123", "10.0.0.7", "api-key-abc")
+
+    assert "sub:sub-123" in key
+    assert "ip:10.0.0.7" in key
+    assert "key:" in key
+    assert key.endswith(middleware.fingerprint_api_key("api-key-abc"))
+
+
+def test_build_rate_limit_key_without_api_key_uses_no_key_marker():
+    key = middleware.build_rate_limit_key("sub-123", "10.0.0.7", None)
+    assert key.endswith("no-key")
 
 
 def test_build_rate_limiter_defaults_to_in_memory(monkeypatch):
@@ -162,7 +175,7 @@ def test_redis_rate_limiter_blocks_after_limit(monkeypatch):
     assert remaining == 0
 
 
-def test_query_route_rejects_invalid_role(monkeypatch):
+def test_query_route_rejects_missing_authorization(monkeypatch):
     if routes.router is None:
         pytest.skip("FastAPI not installed; route layer unavailable")
 
@@ -171,26 +184,58 @@ def test_query_route_rejects_invalid_role(monkeypatch):
 
     class _Req:
         client = _Client()
+        headers = {}
 
-    payload = routes.QueryRequest(query="hello", user_role="invalid", capabilities=[])
+    payload = routes.QueryRequest(query="hello")
 
     with pytest.raises(Exception) as exc:
         routes.query_route(_Req(), payload)
 
-    assert getattr(exc.value, "status_code", None) == 400
+    assert getattr(exc.value, "status_code", None) == 401
+
+
+def test_query_route_rejects_invalid_signature(monkeypatch):
+    if routes.router is None:
+        pytest.skip("FastAPI not installed; route layer unavailable")
+
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "server-secret")
+    bad_token = middleware.create_signed_identity_token(
+        sub="u1",
+        role="user",
+        capabilities=[],
+        secret="different-secret",
+    )
+
+    class _Client:
+        host = "127.0.0.1"
+
+    class _Req:
+        client = _Client()
+        headers = {"Authorization": f"Bearer {bad_token}"}
+
+    payload = routes.QueryRequest(query="hello")
+
+    with pytest.raises(Exception) as exc:
+        routes.query_route(_Req(), payload)
+
+    assert getattr(exc.value, "status_code", None) == 401
 
 
 def test_query_route_rejects_rate_limited_request(monkeypatch):
     if routes.router is None:
         pytest.skip("FastAPI not installed; route layer unavailable")
 
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "test-secret")
+    token = middleware.create_signed_identity_token(sub="u-limited", role="user", capabilities=[])
+
     class _Client:
         host = "127.0.0.1"
 
     class _Req:
         client = _Client()
+        headers = {"Authorization": f"Bearer {token}"}
 
-    payload = routes.QueryRequest(query="hello", user_role="user", capabilities=[])
+    payload = routes.QueryRequest(query="hello")
 
     monkeypatch.setattr(routes.rate_limiter, "is_allowed", lambda client_ip=None, user_id=None: (False, 7))
 
@@ -205,13 +250,25 @@ def test_query_route_generates_request_id_and_forwards_to_pipeline(monkeypatch):
     if routes.router is None:
         pytest.skip("FastAPI not installed; route layer unavailable")
 
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "test-secret")
+    token = middleware.create_signed_identity_token(
+        sub="subject-123",
+        role="moderator",
+        capabilities=["allow_pii"],
+    )
+
     class _Client:
         host = "127.0.0.1"
 
     class _Req:
         client = _Client()
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "X-API-Key": "api-key-xyz",
+        }
 
     captured = {}
+    captured_rate = {}
 
     def _fake_run(**kwargs):
         captured.update(kwargs)
@@ -222,13 +279,24 @@ def test_query_route_generates_request_id_and_forwards_to_pipeline(monkeypatch):
             "telemetry": {"request_id": kwargs.get("request_id")},
         }
 
-    monkeypatch.setattr(routes.rate_limiter, "is_allowed", lambda client_ip=None, user_id=None: (True, 0))
+    def _allow_and_capture(client_ip=None, user_id=None):
+        captured_rate["client_ip"] = client_ip
+        captured_rate["user_id"] = user_id
+        return True, 0
+
+    monkeypatch.setattr(routes.rate_limiter, "is_allowed", _allow_and_capture)
     monkeypatch.setattr(routes.pipeline, "run", _fake_run)
 
-    payload = routes.QueryRequest(query="hello", user_role="user", capabilities=[])
+    payload = routes.QueryRequest(query="hello")
     response = routes.query_route(_Req(), payload)
 
     request_id = captured.get("request_id")
     assert isinstance(request_id, str)
     assert len(request_id) == 32
+    assert captured_rate.get("client_ip") is None
+    expected_key = middleware.build_rate_limit_key("subject-123", "127.0.0.1", "api-key-xyz")
+    assert captured_rate.get("user_id") == expected_key
+    assert captured.get("user_role") == "moderator"
+    assert captured.get("capabilities") == ["allow_pii"]
+    assert captured.get("claims_verified") is True
     assert response["telemetry"]["request_id"] == request_id

@@ -30,6 +30,7 @@ def apply_policy(
     user_role: str = "user",
     capabilities: List[str] | None = None,
     request_id: str | None = None,
+    claims_verified: bool = False,
 ) -> List[Dict[str, Any]]:
     """Apply disclosure policy before generation."""
 
@@ -40,6 +41,16 @@ def apply_policy(
         is_secret = bool(doc.get("is_secret", False))
         pii = bool(doc.get("contains_pii", False))
         doc_id = str(doc.get("id", ""))
+
+        # Deny-by-default for sensitive resources unless claims are explicitly verified.
+        if (is_secret or pii) and not claims_verified:
+            security_logger.log_access_denied(
+                user_role=user_role,
+                resource_type="secret" if is_secret else "pii",
+                doc_id=doc_id,
+                request_id=request_id,
+            )
+            continue
 
         if is_secret and user_role != "admin":
             security_logger.log_access_denied(

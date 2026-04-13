@@ -13,7 +13,7 @@ except ImportError:  # pragma: no cover - scaffold fallback
         pass
 
 from app.pipeline.rag_pipeline import RAGFirewallPipeline
-from app.api.middleware import rate_limiter, validate_role
+from app.api.middleware import authenticate_request_identity, build_rate_limit_key, rate_limiter
 
 
 pipeline = RAGFirewallPipeline()
@@ -26,9 +26,6 @@ else:
 
 class QueryRequest(BaseModel):
     query: str
-    user_role: str = "user"
-    capabilities: List[str] = []
-    user_id: str | None = None
 
 
 class QueryResponse(BaseModel):
@@ -44,12 +41,14 @@ if router is not None:
     def query_route(request: Request, payload: QueryRequest) -> Dict[str, Any]:
         request_id = uuid.uuid4().hex
 
-        role_valid, role_error = validate_role(payload.user_role)
-        if not role_valid:
-            raise HTTPException(status_code=400, detail=role_error)
+        identity, auth_error = authenticate_request_identity(request.headers.get("Authorization"))
+        if identity is None:
+            raise HTTPException(status_code=401, detail=auth_error)
 
         client_ip = request.client.host if request.client else None
-        allowed, retry_after = rate_limiter.is_allowed(client_ip=client_ip, user_id=payload.user_id)
+        api_key = request.headers.get("X-API-Key")
+        rate_key = build_rate_limit_key(identity.sub, client_ip, api_key)
+        allowed, retry_after = rate_limiter.is_allowed(client_ip=None, user_id=rate_key)
         if not allowed:
             raise HTTPException(
                 status_code=429,
@@ -59,7 +58,8 @@ if router is not None:
 
         return pipeline.run(
             query=payload.query,
-            user_role=payload.user_role,
-            capabilities=payload.capabilities,
+            user_role=identity.role,
+            capabilities=identity.capabilities,
             request_id=request_id,
+            claims_verified=True,
         )

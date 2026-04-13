@@ -1,9 +1,13 @@
+import base64
 import hashlib
+import hmac
+import json
 import logging
 import os
 import time
 import uuid
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 try:
@@ -13,8 +17,144 @@ except ImportError:  # pragma: no cover - optional dependency
 
 
 VALID_ROLES = {"user", "admin", "moderator", "service"}
+AUTH_TOKEN_SECRET_ENV = "AUTH_TOKEN_SECRET"
 
 logger = logging.getLogger("retrieval-firewall-rate-limit")
+
+
+@dataclass(frozen=True)
+class VerifiedIdentity:
+    sub: str
+    role: str
+    capabilities: list[str]
+    exp: int
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(data: str) -> bytes:
+    padded = data + "=" * ((4 - len(data) % 4) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (ValueError, base64.binascii.Error) as exc:
+        raise ValueError("Token payload is not valid base64url") from exc
+
+
+def _sign_payload(payload_bytes: bytes, secret: str) -> str:
+    return hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+
+
+def create_signed_identity_token(
+    sub: str,
+    role: str = "user",
+    capabilities: list[str] | None = None,
+    expires_in_seconds: int = 3600,
+    secret: str | None = None,
+) -> str:
+    """Create a signed Bearer token for API identity (used by tests and tooling)."""
+
+    effective_secret = secret if secret is not None else os.getenv(AUTH_TOKEN_SECRET_ENV, "")
+    if not effective_secret:
+        raise ValueError(f"{AUTH_TOKEN_SECRET_ENV} is not configured")
+
+    now = int(time.time())
+    payload = {
+        "sub": str(sub),
+        "role": str(role),
+        "capabilities": [str(x) for x in (capabilities or [])],
+        "exp": now + max(1, int(expires_in_seconds)),
+    }
+
+    payload_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    signature = _sign_payload(payload_bytes, effective_secret)
+    return f"{_b64url_encode(payload_bytes)}.{signature}"
+
+
+def extract_bearer_token(authorization_header: str | None) -> tuple[str | None, str]:
+    if not authorization_header:
+        return None, "Missing Authorization header"
+
+    parts = authorization_header.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        return None, "Invalid Authorization header format. Expected: Bearer <token>"
+
+    return parts[1].strip(), ""
+
+
+def verify_identity_token(token: str, secret: str | None = None) -> tuple[VerifiedIdentity | None, str]:
+    effective_secret = secret if secret is not None else os.getenv(AUTH_TOKEN_SECRET_ENV, "")
+    if not effective_secret:
+        return None, f"Server auth secret is not configured ({AUTH_TOKEN_SECRET_ENV})"
+
+    try:
+        payload_part, signature_part = token.split(".", 1)
+    except ValueError:
+        return None, "Invalid token format"
+
+    try:
+        payload_bytes = _b64url_decode(payload_part)
+    except ValueError as exc:
+        return None, str(exc)
+
+    expected_signature = _sign_payload(payload_bytes, effective_secret)
+    if not hmac.compare_digest(signature_part, expected_signature):
+        return None, "Invalid token signature"
+
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "Invalid token payload"
+
+    sub = str(payload.get("sub", "")).strip()
+    role = str(payload.get("role", "")).strip()
+    capabilities_raw = payload.get("capabilities", [])
+    exp_raw = payload.get("exp", 0)
+
+    if not sub:
+        return None, "Token is missing subject"
+
+    role_valid, role_error = validate_role(role)
+    if not role_valid:
+        return None, role_error
+
+    if not isinstance(capabilities_raw, list):
+        return None, "Token capabilities must be a list"
+    capabilities = [str(x) for x in capabilities_raw]
+
+    try:
+        exp = int(exp_raw)
+    except (TypeError, ValueError):
+        return None, "Token expiration is invalid"
+
+    now = int(time.time())
+    if now >= exp:
+        return None, "Token has expired"
+
+    return VerifiedIdentity(sub=sub, role=role, capabilities=capabilities, exp=exp), ""
+
+
+def authenticate_request_identity(authorization_header: str | None) -> tuple[VerifiedIdentity | None, str]:
+    token, token_error = extract_bearer_token(authorization_header)
+    if token is None:
+        return None, token_error
+    return verify_identity_token(token)
+
+
+def fingerprint_api_key(api_key: str | None) -> str:
+    """Return a stable non-reversible fingerprint for API key based throttling."""
+    if not api_key:
+        return "no-key"
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+
+
+def build_rate_limit_key(subject: str, client_ip: str | None, api_key: str | None) -> str:
+    """Build non-falsifiable identity key: signed subject + ip + API key fingerprint."""
+    normalized_subject = (subject or "anonymous-sub").strip() or "anonymous-sub"
+    normalized_ip = (client_ip or "unknown-ip").strip() or "unknown-ip"
+    api_fingerprint = fingerprint_api_key(api_key)
+    return f"sub:{normalized_subject}|ip:{normalized_ip}|key:{api_fingerprint}"
 
 
 class _RateLimiterBase:
